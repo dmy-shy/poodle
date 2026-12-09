@@ -189,8 +189,14 @@ class NotebookStudioWorker extends NotebookChatWorker {
       await _reserveMicros(
         session,
         claimed,
-        _priced(inputAllowance, generationInputMicrosPerMillionTokens) +
-            _priced(outputLimit, generationOutputMicrosPerMillionTokens) +
+        notebookTokenCostMicros(
+              inputAllowance,
+              generationInputMicrosPerMillionTokens,
+            ) +
+            notebookTokenCostMicros(
+              outputLimit,
+              generationOutputMicrosPerMillionTokens,
+            ) +
             audioCost,
       );
       final result = await (provider as OpenAiNotebookProvider)
@@ -265,11 +271,11 @@ class NotebookStudioWorker extends NotebookChatWorker {
           job,
           tx,
           actualMicros:
-              _priced(
+              notebookTokenCostMicros(
                 result.inputTokens,
                 generationInputMicrosPerMillionTokens,
               ) +
-              _priced(
+              notebookTokenCostMicros(
                 result.outputTokens,
                 generationOutputMicrosPerMillionTokens,
               ) +

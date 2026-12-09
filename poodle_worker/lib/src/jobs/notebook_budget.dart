@@ -2,7 +2,7 @@ part of 'ingestion_worker.dart';
 
 extension _NotebookBudget on NotebookIngestionWorker {
   int _cost(int tokens) =>
-      (tokens * embeddingMicrosPerMillionTokens + 999999) ~/ 1000000;
+      notebookTokenCostMicros(tokens, embeddingMicrosPerMillionTokens);
 
   Future<void> _reserveBudget(
     Session session,

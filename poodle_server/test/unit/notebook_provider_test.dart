@@ -162,6 +162,41 @@ void main() {
       'configured-model',
     );
   });
+  test(
+    'schema-bound planning accepts no evidence and disables storage',
+    () async {
+      transport.response = jsonEncode({
+        'output': [
+          {
+            'type': 'message',
+            'content': [
+              {'type': 'output_text', 'text': '{"queries":["retrieval"]}'},
+            ],
+          },
+        ],
+        'usage': {'input_tokens': 20, 'output_tokens': 8},
+      });
+      final result = await provider.generateStructured(
+        instructions: 'Plan focused searches',
+        question: 'What is retrieval?',
+        context: [],
+        schema: {'type': 'object'},
+        maxOutputTokens: 512,
+      );
+      expect(result.json['queries'], ['retrieval']);
+      final body = jsonDecode(transport.request.content.toString());
+      expect(body['store'], false);
+      expect(body['max_output_tokens'], 512);
+      await expectLater(
+        provider.generate(
+          instructions: 'Answer',
+          question: 'Question',
+          context: [],
+        ),
+        throwsArgumentError,
+      );
+    },
+  );
   test('invalid vectors, row order and missing usage are rejected', () async {
     for (final response in [
       {

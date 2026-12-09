@@ -2,6 +2,12 @@
 
 Source review: 2026-11-15. This is a code inventory, not a claim that every flow has passed device or production acceptance. [ARCHITECTURE.md](../architecture/ARCHITECTURE.md) describes the intended LMS; the historical files under `tasks/` record what was verified at their stated dates.
 
+Notebook RAG update: 2026-12-09. The retrieve-first agent and component refactor
+are implemented, with passing worker regressions. The last recorded live
+reliability, cost and database latency gates remain unresolved; the refactor was
+not remeasured with a paid provider. See [RAG implementation and verification](AGENTIC-RAG-OPTIMIZATION-IMPLEMENTATION.md).
+The rest of this inventory retains the base review date above.
+
 ## Delivery stages
 
 | Architecture stage | Current state | Main gaps |
@@ -26,7 +32,7 @@ Source review: 2026-11-15. This is a code inventory, not a claim that every flow
 | --- | --- | --- |
 | Identity and institutions | Email verification, password reset, JWT sessions, optional Google login/link, email change, role-aware university requests and invitations. | Real provider configuration, delivered-link and multi-role device acceptance; legacy ownership backfill. |
 | Courses and teaching | Membership/tenancy checks, course creation/publication, ordered content, private files, starred/hidden preferences, teacher activity editing, assignments, versioned submissions, grading, tests, student tasks and grades. | Formal completion percentage and broader course browsing filters/sort/layout preferences. |
-| Notebook | Private assessment notebooks, source selection/upload/removal, cited bilingual chat, saved notes, quiz/flash cards/audio, durable worker jobs and budget accounting. | Website/YouTube and other media import; scanned-PDF reliability and remaining mobile acceptance. |
+| Notebook | Private assessment notebooks, source selection/upload/removal, bounded retrieve-first cited bilingual chat, saved notes, quiz/flash cards/audio, durable worker jobs and budget accounting. The RAG worker has focused protocol, evidence, provider, execution and shared-pricing components. | Failed live RAG reliability/cost/database latency gates require review; refactored source has no new paid measurement. Website/YouTube and other media import, scanned-PDF reliability and remaining mobile acceptance are still open. |
 | Search | Membership-filtered course/section/activity search, recent history, keyword fallback, optional embedding ranking and independent index worker. | Pilot relevance calibration, indexing operations, accessibility and load validation. |
 | Messaging | Pair conversations, eligible-peer lookup, persistent messages, idempotent sends, history and read cursors; live Flutter inbox and conversation screens. | Server streams, push, offline history and reconnect catch-up. The current Flutter banner polls. |
 | Calendar and announcements | Calendar derives opening/closing dates from published assessments and caches them. Course content can expose announcement rows, including development seed content. | Teacher-created calendar events, dedicated announcements feed, reminder scheduling and a live Home announcements route. |
