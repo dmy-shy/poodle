@@ -17,6 +17,17 @@ abstract interface class NotebookQueryEmbeddingProvider {
   Future<NotebookEmbeddingBatch> embedQuery(String text);
 }
 
+/// Internal schema-bound generation, including planning without source text.
+abstract interface class NotebookStructuredGenerationProvider {
+  Future<NotebookGenerationResult> generateStructured({
+    required String instructions,
+    required String question,
+    required List<NotebookContextChunk> context,
+    Map<String, Object?>? schema,
+    int maxOutputTokens = 1200,
+  });
+}
+
 class NotebookContextChunk {
   const NotebookContextChunk({
     required this.id,
@@ -225,7 +236,7 @@ class OpenAiEmbeddingProvider implements EmbeddingProvider {
 }
 
 class OpenAiNotebookProvider extends OpenAiEmbeddingProvider
-    implements NotebookAiProvider {
+    implements NotebookAiProvider, NotebookStructuredGenerationProvider {
   OpenAiNotebookProvider({
     required super.apiKey,
     super.client,
@@ -249,6 +260,7 @@ class OpenAiNotebookProvider extends OpenAiEmbeddingProvider
     context: context,
   );
 
+  @override
   Future<NotebookGenerationResult> generateStructured({
     required String instructions,
     required String question,
@@ -258,7 +270,9 @@ class OpenAiNotebookProvider extends OpenAiEmbeddingProvider
   }) async {
     if (instructions.trim().isEmpty ||
         question.trim().isEmpty ||
-        context.isEmpty) {
+        (context.isEmpty && schema == null) ||
+        maxOutputTokens < 1 ||
+        maxOutputTokens > 4096) {
       throw ArgumentError(
         'Generation requires instructions, a question and evidence.',
       );
@@ -275,7 +289,7 @@ class OpenAiNotebookProvider extends OpenAiEmbeddingProvider
         .toList(growable: false);
     final response = await _post('/v1/responses', {
       'model': generationModel,
-      if (schema != null) 'store': false,
+      'store': false,
       if (reasoningEffort != null) 'reasoning': {'effort': reasoningEffort},
       'instructions': instructions,
       'input': [

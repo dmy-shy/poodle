@@ -15,7 +15,8 @@ import 'package:test/test.dart';
 
 import '../../../poodle_server/test/integration/test_tools/serverpod_test_tools.dart';
 
-class _ObservedProvider implements NotebookAiProvider {
+class _ObservedProvider
+    implements NotebookAiProvider, NotebookStructuredGenerationProvider {
   _ObservedProvider(this.delegate);
   final OpenAiNotebookProvider delegate;
   final failures = <Map<String, Object?>>[];
@@ -48,6 +49,24 @@ class _ObservedProvider implements NotebookAiProvider {
       instructions: instructions,
       question: question,
       context: context,
+    ),
+  );
+
+  @override
+  Future<NotebookGenerationResult> generateStructured({
+    required String instructions,
+    required String question,
+    required List<NotebookContextChunk> context,
+    Map<String, Object?>? schema,
+    int maxOutputTokens = 1200,
+  }) => _observe(
+    'structured',
+    () => delegate.generateStructured(
+      instructions: instructions,
+      question: question,
+      context: context,
+      schema: schema,
+      maxOutputTokens: maxOutputTokens,
     ),
   );
 }

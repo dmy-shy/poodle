@@ -9,21 +9,32 @@ import 'package:poodle_server/src/generated/protocol.dart';
 import 'package:poodle_worker/poodle_worker.dart';
 import 'package:serverpod/serverpod.dart';
 import 'package:test/test.dart';
+import '../../tool/controls/database_control_worker.dart';
+import '../../tool/evaluate_agentic_rag.dart';
 
 import '../../../poodle_server/test/integration/test_tools/serverpod_test_tools.dart';
 
-class ChatProvider implements NotebookAiProvider {
+class ChatProvider
+    implements NotebookAiProvider, NotebookStructuredGenerationProvider {
   int embeds = 0;
   int generations = 0;
   bool forged = false;
   bool insufficient = false;
   bool unavailable = false;
   Future<void> Function()? duringGeneration;
+  Future<void> Function()? duringAssessment;
+  Future<void> Function()? duringEmbedding;
+  List<String> refinedQueries = [];
+  final searches = <String>[];
+  int checks = 0;
+  bool citeAll = false;
   List<NotebookContextChunk> evidence = [];
   @override
   Future<NotebookEmbeddingBatch> embed(List<String> texts) async {
     embeds++;
+    searches.addAll(texts);
     if (unavailable) throw const NotebookProviderException('rate_limited');
+    await duringEmbedding?.call();
     return NotebookEmbeddingBatch(
       vectors: [List.filled(1536, 0.1)],
       inputTokens: 4,
@@ -41,12 +52,66 @@ class ChatProvider implements NotebookAiProvider {
     await duringGeneration?.call();
     return NotebookGenerationResult(
       json: {
-        'answer': 'Grounded answer',
-        'citationIds': [forged ? const Uuid().v4() : context.first.id],
+        'answer': insufficient ? '' : 'Grounded answer',
+        'citationIds': insufficient
+            ? []
+            : [
+                if (forged)
+                  const Uuid().v4()
+                else if (citeAll)
+                  ...context.map((c) => c.id)
+                else
+                  context.first.id,
+              ],
         'insufficientEvidence': insufficient,
       },
       inputTokens: 40,
       outputTokens: 8,
+    );
+  }
+
+  @override
+  Future<NotebookGenerationResult> generateStructured({
+    required String instructions,
+    required String question,
+    required List<NotebookContextChunk> context,
+    Map<String, Object?>? schema,
+    int maxOutputTokens = 1200,
+  }) async {
+    final actions = (schema!['properties'] as Map)['action'] as Map;
+    final canSearch = (actions['enum'] as List).contains('search');
+    if (canSearch) {
+      checks++;
+      await duringAssessment?.call();
+      if (refinedQueries.isNotEmpty) {
+        return NotebookGenerationResult(
+          json: {
+            'action': 'search',
+            'answer': '',
+            'citationIds': <String>[],
+            'queries': refinedQueries,
+            'gap': 'Ranking details are missing.',
+          },
+          inputTokens: 40,
+          outputTokens: 8,
+        );
+      }
+    }
+    final result = await generate(
+      instructions: instructions,
+      question: question,
+      context: context,
+    );
+    return NotebookGenerationResult(
+      json: {
+        ...(Map<String, Object?>.from(result.json)
+          ..remove('insufficientEvidence')),
+        'action': 'answer',
+        'queries': <String>[],
+        'gap': '',
+      },
+      inputTokens: result.inputTokens,
+      outputTokens: result.outputTokens,
     );
   }
 }
@@ -508,6 +573,354 @@ void main() {
       );
 
       test(
+        'live PostgreSQL claim-through-commit RAG comparison',
+        () async {
+          final env = Platform.environment;
+          int configured(String key) => int.parse(env[key]!);
+          final embeddingPrice = configured(
+            'NOTEBOOK_EMBEDDING_MICROS_PER_MILLION_TOKENS',
+          );
+          final inputPrice = configured(
+            'NOTEBOOK_INPUT_MICROS_PER_MILLION_TOKENS',
+          );
+          final outputPrice = configured(
+            'NOTEBOOK_OUTPUT_MICROS_PER_MILLION_TOKENS',
+          );
+          final cap = configured('NOTEBOOK_EVALUATION_CAP_MICROS');
+          final delegate = OpenAiNotebookProvider(
+            apiKey: env['OPENAI_API_KEY']!,
+            generationModel: env['NOTEBOOK_GENERATION_MODEL']!,
+            reasoningEffort: env['NOTEBOOK_REASONING_EFFORT'],
+          );
+          addTearDown(delegate.close);
+          final metered = EvaluationMeteredProvider(
+            delegate,
+            embeddingPrice,
+            inputPrice,
+            outputPrice,
+          );
+          final corpus =
+              jsonDecode(
+                    await File(
+                      'test/fixtures/agentic_rag/v1.json',
+                    ).readAsString(),
+                  )
+                  as Map;
+          await verifyFrozenEvaluationInputs();
+          final passages = corpus['chunks'] as List;
+          final corpusAllowance =
+              utf8.encode(jsonEncode(passages)).length + 1024;
+          if ((corpusAllowance * embeddingPrice + 999999) ~/ 1000000 > cap) {
+            fail('Database indexing cap exhausted');
+          }
+          late NotebookEmbeddingBatch indexed;
+          var indexingCost = 0;
+          var corpusUnknown =
+              (corpusAllowance * embeddingPrice + 999999) ~/ 1000000;
+          final rows = <Map<String, Object?>>[];
+          var unknown = 0;
+          final report = File(
+            env['NOTEBOOK_DATABASE_EVALUATION_REPORT'] ??
+                '/tmp/poodle-rag-database.json',
+          );
+          final schedule = <Map<String, Object?>>[
+            for (final size in [14, 140])
+              for (final (caseIndex, c) in (corpus['cases'] as List).indexed)
+                for (final path
+                    in caseIndex.isEven
+                        ? ['control', 'optimized']
+                        : ['optimized', 'control'])
+                  {
+                    'path': path,
+                    'caseId': c['id'],
+                    'category': c['category'],
+                    'language': c['language'],
+                    'selectedSourceCount': 1,
+                    'selectedChunkCount': size,
+                  },
+          ];
+          Map<String, Object?>? activeAttempt;
+          List<Map<String, Object?>> reportRows() => [
+            ...rows,
+            ?activeAttempt,
+            for (final pending in schedule.skip(
+              rows.length + (activeAttempt == null ? 0 : 1),
+            ))
+              {
+                ...pending,
+                'notRun': true,
+                'failed': true,
+                'failureCode': 'not_run',
+              },
+          ];
+          Future<void> saveSnapshot() => writeEvaluationReport(report, {
+            'status': 'incomplete',
+            'passed': false,
+            'scheduled': 96,
+            'executed': rows.length,
+            'startedOutcomes': rows.length + (activeAttempt == null ? 0 : 1),
+            'corpusEmbeddingCostMicros': indexingCost,
+            'unknownUsageAllowanceMicros':
+                unknown +
+                corpusUnknown +
+                (activeAttempt?['unknownUsageAllowanceMicros'] as int? ?? 0),
+            'results': reportRows(),
+            'teacherReview': 'deferred',
+          });
+          try {
+            await saveSnapshot();
+            indexed = await metered.embed([
+              for (final c in passages) c['text'] as String,
+            ]);
+            indexingCost = metered.micros;
+            corpusUnknown = 0;
+            for (final copies in [1, 10]) {
+              final f = await fixture();
+              await NotebookJobRecord.db.updateRow(
+                session,
+                f.job.copyWith(status: 'failed'),
+              );
+              final version = (await NotebookSourceVersionRecord.db
+                  .findFirstRow(
+                    session,
+                    where: (t) => t.sourceId.equals(f.source.id),
+                  ))!;
+              await NotebookChunkRecord.db.deleteWhere(
+                session,
+                where: (t) => t.sourceId.equals(f.source.id),
+              );
+              await NotebookChunkRecord.db.insert(session, [
+                for (var copy = 0; copy < copies; copy++)
+                  for (var i = 0; i < passages.length; i++)
+                    NotebookChunkRecord(
+                      sourceId: f.source.id!,
+                      sourceVersionId: version.id!,
+                      blockId: '${passages[i]['id']}-$copy',
+                      locationLabel: '${passages[i]['location']} (copy $copy)',
+                      content: passages[i]['text'] as String,
+                      embedding: Vector(indexed.vectors[i]),
+                    ),
+              ]);
+              for (final (caseIndex, c) in (corpus['cases'] as List).indexed) {
+                for (final path
+                    in caseIndex.isEven
+                        ? ['control', 'optimized']
+                        : ['optimized', 'control']) {
+                  final subject = path == 'control'
+                      ? DatabaseControlWorker(
+                          provider: metered,
+                          embeddingSpace: 'test-chat-v1',
+                          embeddingMicrosPerMillionTokens: embeddingPrice,
+                          generationInputMicrosPerMillionTokens: inputPrice,
+                          generationOutputMicrosPerMillionTokens: outputPrice,
+                        )
+                      : NotebookChatWorker(
+                          provider: metered,
+                          embeddingSpace: 'test-chat-v1',
+                          embeddingMicrosPerMillionTokens: embeddingPrice,
+                          generationInputMicrosPerMillionTokens: inputPrice,
+                          generationOutputMicrosPerMillionTokens: outputPrice,
+                        );
+                  final reservation = subject.createAgent().reservationMicros(
+                    c['question'] as String,
+                  );
+                  if (metered.micros + unknown + reservation > cap) {
+                    fail('Database comparison cap exhausted');
+                  }
+                  activeAttempt = {
+                    ...schedule[rows.length],
+                    'notRun': false,
+                    'failed': true,
+                    'incompleteAttempt': true,
+                    'failureCode': 'incomplete_attempt',
+                    'unknownUsageAllowanceMicros': reservation,
+                  };
+                  await saveSnapshot();
+                  final payload = Map<String, Object?>.from(
+                    jsonDecode(f.job.privatePayload!) as Map,
+                  )..['question'] = c['question'];
+                  final job = await NotebookJobRecord.db.insertRow(
+                    session,
+                    NotebookJobRecord(
+                      ownerUserId: f.job.ownerUserId,
+                      notebookId: f.notebook.id,
+                      jobType: 'chat',
+                      requestKey: const Uuid().v4(),
+                      privatePayload: jsonEncode(payload),
+                    ),
+                  );
+                  final queued = Stopwatch()..start();
+                  final watch = Stopwatch()..start();
+                  final claimed = await subject.claim(session);
+                  final claimMicros = watch.elapsedMicroseconds;
+                  final startCost = metered.micros;
+                  final operationStart = metered.operations.length;
+                  if (claimed == null || claimed.id != job.id) {
+                    fail('Database comparison claim mismatch');
+                  }
+                  await subject.process(session, claimed);
+                  metered.sealAttempt();
+                  watch.stop();
+                  queued.stop();
+                  final done = await stored(job);
+                  final saved = await turns(f.notebook);
+                  final complete = done.status == 'complete';
+                  if (!complete) unknown += reservation;
+                  activeAttempt = null;
+                  rows.add({
+                    'path': path,
+                    'caseId': c['id'],
+                    'category': c['category'],
+                    'language': c['language'],
+                    'selectedSourceCount': 1,
+                    'selectedChunkCount': passages.length * copies,
+                    'latencyMs': watch.elapsedMicroseconds / 1000,
+                    'claimMicros': claimMicros,
+                    'queuedToCommitMicros': queued.elapsedMicroseconds,
+                    'failed': !complete,
+                    'failureCode': complete
+                        ? null
+                        : evaluationFailureCode(
+                            NotebookIngestionException(
+                              done.failureCode ?? 'evaluation_failed',
+                            ),
+                          ),
+                    'providerCostMicros': metered.micros - startCost,
+                    'unknownUsageAllowanceMicros': complete ? 0 : reservation,
+                    'inputTokens': metered.operations
+                        .skip(operationStart)
+                        .fold<int>(
+                          0,
+                          (n, op) => n + (op['inputTokens'] as int? ?? 0),
+                        ),
+                    'outputTokens': metered.operations
+                        .skip(operationStart)
+                        .fold<int>(
+                          0,
+                          (n, op) => n + (op['outputTokens'] as int? ?? 0),
+                        ),
+                    'operations': metered.operations
+                        .skip(operationStart)
+                        .toList(),
+                    'workerStageMicros': subject.processingTimings,
+                    'citationValidity':
+                        complete &&
+                        (saved.last.insufficientEvidence ||
+                            (jsonDecode(saved.last.citationsJson) as List)
+                                .isNotEmpty),
+                  });
+                  await saveSnapshot();
+                }
+              }
+            }
+          } finally {
+            final all = reportRows();
+            final summary = summarizeEvaluation(all);
+            final control = summary['control'] as Map,
+                candidate = summary['optimized'] as Map;
+            final complete =
+                rows.length == 96 && rows.every((r) => r['failed'] == false);
+            bool noRegression(String key) =>
+                candidate[key] is num &&
+                control[key] is num &&
+                (candidate[key] as num) <= (control[key] as num);
+            final sizeSummaries = {
+              for (final size in [14, 140])
+                '$size': summarizeEvaluation(
+                  all.where((r) => r['selectedChunkCount'] == size).toList(),
+                ),
+            };
+            final sizesPass = sizeSummaries.values.every((summaries) {
+              final a = summaries['control'] as Map,
+                  b = summaries['optimized'] as Map;
+              return a['scheduled'] == 24 &&
+                  b['scheduled'] == 24 &&
+                  b['p50Ms'] is num &&
+                  a['p50Ms'] is num &&
+                  b['p95Ms'] is num &&
+                  a['p95Ms'] is num &&
+                  (b['p50Ms'] as num) <= (a['p50Ms'] as num) &&
+                  (b['p95Ms'] as num) <= (a['p95Ms'] as num);
+            });
+            final passed =
+                complete &&
+                sizesPass &&
+                noRegression('p50Ms') &&
+                noRegression('p95Ms');
+            final candidateFingerprint = await evaluationCandidateFingerprint();
+            await writeEvaluationReport(report, {
+              'status': rows.length != 96
+                  ? 'incomplete'
+                  : complete
+                  ? 'completed'
+                  : 'completed_with_failures',
+              'passed': passed,
+              'scheduled': 96,
+              'executed': rows.length,
+              'startedOutcomes': rows.length + (activeAttempt == null ? 0 : 1),
+              'candidateSha256': candidateFingerprint.sha256,
+              'candidateFilesSha256': candidateFingerprint.files,
+              'controlSha256': frozenControlHash,
+              'fixtureSha256': frozenFixtureHash,
+              'model': delegate.generationModel,
+              'reasoningEffort': delegate.reasoningEffort,
+              'prices': {
+                'embedding': embeddingPrice,
+                'input': inputPrice,
+                'output': outputPrice,
+              },
+              'timingBoundaries':
+                  'claim call through committed process return; polling absent; immediate claim, no production queue load; post-commit inspection excluded',
+              'corpusEmbeddingCostMicros': indexingCost,
+              'unknownUsageAllowanceMicros':
+                  unknown +
+                  corpusUnknown +
+                  (activeAttempt?['unknownUsageAllowanceMicros'] as int? ?? 0),
+              'bySelectedChunkCount': sizeSummaries,
+              'summary': summary,
+              'results': all,
+              'teacherReview': 'deferred',
+            });
+            expect(
+              passed,
+              true,
+              reason:
+                  'Database comparison must complete without median/p95 regression',
+            );
+          }
+        },
+        skip: Platform.environment['NOTEBOOK_LIVE_DATABASE_EVALUATION'] != '1'
+            ? 'Explicit paid database evaluation opt-in required'
+            : false,
+        timeout: const Timeout(Duration(minutes: 30)),
+      );
+
+      for (final timeout in [true, false]) {
+        test(
+          'late or unexpected provider completion retains conservative settlement ($timeout)',
+          () async {
+            final f = await fixture();
+            provider.duringGeneration = () async {
+              if (timeout) throw TimeoutException('private');
+              throw StateError('private');
+            };
+            await worker.runOnce(session);
+            expect(
+              (await stored(f.job)).failureCode,
+              timeout ? 'timeout' : 'chat_failed',
+            );
+            expect((await stored(f.job)).status, 'queued');
+            expect(await turns(f.notebook), isEmpty);
+            expect(
+              (await NotebookUsageMonthRecord.db.findFirstRow(
+                session,
+              ))!.reservedMicros,
+              0,
+            );
+          },
+        );
+      }
+      test(
         'hybrid retrieval persists two private turns with server-owned citations and settles budget',
         () async {
           final f = await fixture();
@@ -527,6 +940,11 @@ void main() {
           final saved = await turns(f.notebook);
           expect(saved.map((t) => t.role), ['user', 'assistant']);
           expect(saved.last.content, 'Grounded answer');
+          expect(
+            worker.processingTimings.keys,
+            containsAll(['authorization', 'retrieval', 'persistence']),
+          );
+          expect(provider.generations, 1);
           final citation =
               (jsonDecode(saved.last.citationsJson) as List).single as Map;
           expect(citation['sourceId'], f.source.id.toString());
@@ -537,6 +955,290 @@ void main() {
           expect(usage.spentMicros - priorSpent, 52);
           expect(await worker.runOnce(session), false);
           expect(await turns(f.notebook), hasLength(2));
+        },
+      );
+      test(
+        'follow-up retrieval resolves a new passage in the same selected version',
+        () async {
+          final f = await fixture();
+          final version = (await NotebookSourceVersionRecord.db.findFirstRow(
+            session,
+            where: (t) => t.sourceId.equals(f.source.id),
+          ))!;
+          for (var i = 0; i < 8; i++) {
+            await NotebookChunkRecord.db.insertRow(
+              session,
+              NotebookChunkRecord(
+                sourceId: f.source.id!,
+                sourceVersionId: version.id!,
+                blockId: 'filler-$i',
+                locationLabel: 'Paragraph ${i + 2}',
+                content: 'Retrieval finds evidence $i.',
+                embedding: Vector(List.filled(1536, 0.1)),
+              ),
+            );
+          }
+          final target = await NotebookChunkRecord.db.insertRow(
+            session,
+            NotebookChunkRecord(
+              sourceId: f.source.id!,
+              sourceVersionId: version.id!,
+              blockId: 'ranking',
+              locationLabel: 'Page 7',
+              pageNumber: 7,
+              content: 'Ranking orders the evidence.',
+              embedding: Vector(List.filled(1536, -0.1)),
+            ),
+          );
+          provider.refinedQueries = ['ranking'];
+          provider.citeAll = true;
+          await worker.runOnce(session);
+          expect((await stored(f.job)).status, 'complete');
+          expect(provider.searches, ['How does retrieval work?', 'ranking']);
+          expect(provider.evidence, hasLength(8));
+          expect(
+            provider.evidence.map((c) => c.id),
+            contains(target.id.toString()),
+          );
+          final saved = await turns(f.notebook);
+          final citations = jsonDecode(saved.last.citationsJson) as List;
+          final citation = citations.cast<Map>().singleWhere(
+            (c) => c['chunkId'] == target.id.toString(),
+          );
+          expect(citation['locationLabel'], 'Page 7');
+          expect(citation['sourceVersionId'], version.id.toString());
+          final passage = await NotebookChunkRecord.db.findById(
+            session,
+            UuidValue.withValidation(citation['chunkId'] as String),
+          );
+          expect(passage!.content, 'Ranking orders the evidence.');
+          expect(
+            (await NotebookUsageMonthRecord.db.findFirstRow(
+              session,
+            ))!.reservedMicros,
+            0,
+          );
+        },
+      );
+      for (final change in [
+        'membership',
+        'selection',
+        'version',
+        'config',
+        'publication',
+      ]) {
+        test(
+          '$change change between passes stops retrieval and persistence',
+          () async {
+            final f = await fixture();
+            provider.refinedQueries = ['ranking'];
+            provider.duringAssessment = () async {
+              switch (change) {
+                case 'membership':
+                  await CourseMembership.db.updateRow(
+                    session,
+                    f.membership.copyWith(active: false),
+                  );
+                case 'selection':
+                  await NotebookSourceSelectionRecord.db.insertRow(
+                    session,
+                    NotebookSourceSelectionRecord(
+                      notebookId: f.notebook.id!,
+                      sourceId: f.source.id!,
+                      selected: false,
+                      selectedVersion: 1,
+                    ),
+                  );
+                case 'version':
+                  await NotebookSourceRecord.db.updateRow(
+                    session,
+                    f.source.copyWith(currentVersion: 2),
+                  );
+                case 'config':
+                  await NotebookAssessmentConfigRecord.db.updateRow(
+                    session,
+                    f.config.copyWith(revision: f.config.revision + 1),
+                  );
+                case 'publication':
+                  await CourseActivityRecord.db.updateRow(
+                    session,
+                    f.material.copyWith(published: false),
+                  );
+              }
+            };
+            await worker.runOnce(session);
+            expect((await stored(f.job)).status, 'failed');
+            expect(
+              (await stored(f.job)).failureCode,
+              change == 'membership' ? 'unavailable' : 'sources_changed',
+            );
+            expect(provider.searches, ['How does retrieval work?']);
+            expect(await turns(f.notebook), isEmpty);
+            expect(
+              (await NotebookUsageMonthRecord.db.findFirstRow(
+                session,
+              ))!.reservedMicros,
+              0,
+            );
+          },
+        );
+      }
+      test('unselected private text never reaches either pass', () async {
+        final f = await fixture();
+        final privateSource = await NotebookSourceRecord.db.insertRow(
+          session,
+          NotebookSourceRecord(
+            courseId: f.source.courseId,
+            ownerUserId: f.notebook.ownerUserId,
+            notebookId: f.notebook.id,
+            fileName: 'unselected.txt',
+            format: 'txt',
+            storageId: 'private',
+            storagePath: 'not-selected',
+            status: 'ready',
+            currentVersion: 1,
+          ),
+        );
+        final version = await NotebookSourceVersionRecord.db.insertRow(
+          session,
+          NotebookSourceVersionRecord(
+            sourceId: privateSource.id!,
+            version: 1,
+            checksum: 'v1',
+            title: 'Private unselected',
+            extractedText: 'ranking private-secret',
+            status: 'ready',
+            embeddingSpace: 'test-chat-v1',
+          ),
+        );
+        await NotebookChunkRecord.db.insertRow(
+          session,
+          NotebookChunkRecord(
+            sourceId: privateSource.id!,
+            sourceVersionId: version.id!,
+            blockId: 'secret',
+            content: 'ranking private-secret',
+            embedding: Vector(List.filled(1536, 0.1)),
+          ),
+        );
+        await NotebookSourceSelectionRecord.db.insertRow(
+          session,
+          NotebookSourceSelectionRecord(
+            notebookId: f.notebook.id!,
+            sourceId: privateSource.id!,
+            selected: false,
+            selectedVersion: 1,
+          ),
+        );
+        provider.refinedQueries = ['ranking'];
+        await worker.runOnce(session);
+        expect((await stored(f.job)).status, 'complete');
+        expect(provider.searches, ['How does retrieval work?', 'ranking']);
+        expect(
+          provider.evidence.any((c) => c.text.contains('private-secret')),
+          false,
+        );
+      });
+      test(
+        'budget exhaustion blocks retrieval before any provider call',
+        () async {
+          final f = await fixture();
+          final now = DateTime.now().toUtc();
+          final usage = await NotebookUsageMonthRecord.db.findFirstRow(session);
+          final row =
+              usage ??
+              await NotebookUsageMonthRecord.db.insertRow(
+                session,
+                NotebookUsageMonthRecord(
+                  monthUtc: DateTime.utc(now.year, now.month),
+                ),
+              );
+          await NotebookUsageMonthRecord.db.updateRow(
+            session,
+            row.copyWith(capMicros: 1),
+          );
+          try {
+            await worker.runOnce(session);
+            expect(
+              (await stored(f.job)).failureCode,
+              'monthly_budget_exceeded',
+            );
+            expect(provider.checks, 0);
+            expect(provider.embeds, 0);
+            expect(await turns(f.notebook), isEmpty);
+          } finally {
+            final current = (await NotebookUsageMonthRecord.db.findById(
+              session,
+              row.id!,
+            ))!;
+            await NotebookUsageMonthRecord.db.updateRow(
+              session,
+              current.copyWith(capMicros: row.capMicros),
+            );
+          }
+        },
+      );
+      test(
+        'passage changed between retrieval passes cannot persist old evidence',
+        () async {
+          final f = await fixture();
+          provider.refinedQueries = ['ranking'];
+          provider.duringAssessment = () async {
+            final chunk = (await NotebookChunkRecord.db.findFirstRow(
+              session,
+              where: (t) => t.sourceId.equals(f.source.id),
+            ))!;
+            await NotebookChunkRecord.db.updateRow(
+              session,
+              chunk.copyWith(content: 'Changed passage.'),
+            );
+          };
+          await worker.runOnce(session);
+          expect((await stored(f.job)).failureCode, 'sources_changed');
+          expect(await turns(f.notebook), isEmpty);
+        },
+      );
+      test(
+        'changed citation location during generation cannot persist',
+        () async {
+          final f = await fixture();
+          provider.duringGeneration = () async {
+            final chunk = (await NotebookChunkRecord.db.findFirstRow(
+              session,
+              where: (t) => t.sourceId.equals(f.source.id),
+            ))!;
+            await NotebookChunkRecord.db.updateRow(
+              session,
+              chunk.copyWith(locationLabel: 'Forged page'),
+            );
+          };
+          await worker.runOnce(session);
+          expect((await stored(f.job)).failureCode, 'sources_changed');
+          expect(await turns(f.notebook), isEmpty);
+        },
+      );
+      test(
+        'an expired chat lease is recovered and the old owner cannot save',
+        () async {
+          final f = await fixture();
+          final old = (await worker.claim(session))!;
+          await NotebookJobRecord.db.updateRow(
+            session,
+            old.copyWith(
+              leaseExpiresAt: DateTime.now().toUtc().subtract(
+                const Duration(minutes: 1),
+              ),
+            ),
+          );
+          final recovered = (await worker.claim(session))!;
+          expect(recovered.attempts, 2);
+          await worker.process(session, old);
+          expect(provider.checks, 0);
+          await worker.process(session, recovered);
+          await worker.process(session, recovered);
+          expect((await stored(f.job)).status, 'complete');
+          expect(await turns(f.notebook), hasLength(2));
+          expect(provider.checks, 1);
         },
       );
       test(

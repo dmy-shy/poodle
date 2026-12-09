@@ -10,6 +10,9 @@ import '../extractors/text_extractor.dart';
 import '../extractors/document_extractor.dart';
 import '../extractors/upload_scanner.dart';
 
+import 'notebook_rag_agent.dart';
+import 'notebook_pricing.dart';
+
 part 'chat_worker.dart';
 part 'studio_worker.dart';
 part 'studio_format.dart';

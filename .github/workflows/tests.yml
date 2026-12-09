@@ -7,6 +7,32 @@ on:
     branches: [main]
 
 jobs:
+  flutter:
+    # The committed font-rendering goldens are generated on macOS.
+    # Keep exact pixel comparisons on that platform and the SDK pinned in .fvmrc.
+    runs-on: macos-15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version-file: .fvmrc
+
+      - name: Install dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Flutter tests
+        working-directory: poodle_flutter
+        run: flutter test --no-pub --coverage --concurrency=1
+
+      - name: Upload Flutter coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: poodle-flutter-coverage
+          path: poodle_flutter/coverage/
+
   test:
     runs-on: ubuntu-latest
     # Disposable CI databases only; never use these values outside tests.
@@ -24,10 +50,6 @@ jobs:
       - name: Install dependencies
         id: dependencies
         run: flutter pub get --enforce-lockfile
-
-      - name: Flutter tests
-        working-directory: poodle_flutter
-        run: flutter test --no-pub --coverage
 
       - name: Calendar browser regressions
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
@@ -73,6 +95,5 @@ jobs:
         with:
           name: poodle-coverage
           path: |
-            poodle_flutter/coverage/
             poodle_server/coverage/
             poodle_worker/coverage/

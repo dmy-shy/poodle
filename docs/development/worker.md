@@ -47,6 +47,12 @@ configuration exits before opening storage or calling OpenAI. Starting this
 worker is separate from starting the API; migrations must already be applied.
 The demo worker has also been exercised against the development database.
 
+Worker source changes are loaded through the worker's own process lifecycle.
+Stop it gracefully and restart it with the same configured environment when
+loading a new build. Serverpod's API/Flutter hot reload does not replace this
+separate process. The RAG component refactor requires no database migration or
+re-embedding; deployment still needs the existing lease and retry rules.
+
 The embedding model is pinned to `text-embedding-3-small`, 1,536 dimensions,
 with persisted identity `openai:text-embedding-3-small:1536:v1`. Query retrieval
 requires an identical identity. Existing versions marked `legacy-unidentified`
@@ -94,7 +100,13 @@ The Responses adapter uses a strict JSON schema for answers and citations.
   identity before requests and completion. Changed snapshots fail safely.
 - Vector cosine and PostgreSQL lexical rankings are restricted to authorized
   selected versions **before scoring**, combined with reciprocal rank fusion,
-  and limited to eight evidence chunks. Evidence is treated as untrusted text.
+  and limited to eight evidence chunks per query. Evidence is treated as untrusted text.
+- The retrieve-first agent embeds the original question unchanged, then makes
+  one structured answer/search decision. One or two validated focused queries
+  may trigger one follow-up retrieval pass and one final answer generation.
+  Across queries, a separate round-robin merge retains eight chunks and the first
+  record for each ID. The agent has no database authority; the worker supplies
+  retrieval and authorization callbacks. See [RAG architecture](../architecture/AGENTIC-RAG.md).
 - Valid responses must cite retrieved chunk IDs. Citation titles/version IDs/
   locations come from persisted records. Invalid citations save no answer.
   Insufficient evidence produces an English/Ukrainian server refusal.
@@ -123,6 +135,45 @@ tesseract --list-langs
 ```
 
 Confirm the language list includes both `eng` and `ukr` before running tests.
+
+### Agentic RAG regression checks
+
+Run these commands from `poodle_worker/` for the refactored agent and shared
+notebook pricing:
+
+```sh
+rtk proxy dart analyze
+rtk proxy dart format --output=none --set-exit-if-changed \
+  lib/src/jobs test/unit/notebook_rag_agent_test.dart test/unit/jobs \
+  test/unit/agentic_rag_evaluation_test.dart test/integration/chat_worker_test.dart \
+  tool/evaluate_agentic_rag.dart tool/evaluation_metrics.dart
+rtk proxy dart test test/unit --reporter expanded
+rtk proxy dart test test/integration/chat_worker_test.dart \
+  test/integration/ingestion_worker_test.dart --concurrency=1 --reporter expanded
+```
+
+The unit suite includes deterministic evaluation with provider doubles. Agent
+tests pin prompts/schema ordering against
+`test/fixtures/agentic_rag/protocol_contract.json`; the separate
+`test/fixtures/agentic_rag/v1.json` corpus and frozen three-generation control
+retain their original hashes. Focused tests under `test/unit/jobs/` cover
+evidence traversal, deadline/timing boundaries and pricing. Chat/Studio and
+ingestion integration tests exercise the affected budget consumers as well as
+authorization, source mutation and durable completion.
+
+The 2026-12-09 refactor checks passed 113 unit and 45 integration tests. One paid
+database comparison was skipped. These commands do not opt into live OpenAI
+evaluation or repeat the earlier server/Flutter suites. See the
+[implementation checkpoint](../status/AGENTIC-RAG-OPTIMIZATION-IMPLEMENTATION.md#refactor-verification)
+for the exact verification scope and remaining runtime checks.
+
+New evaluation reports include `candidateFilesSha256` for the agent, shared
+pricing and Dart files directly inside `lib/src/jobs/notebook_rag/`.
+`candidateSha256` is the hash of that sorted manifest. Keep historical reports
+unchanged and compare or pool only matching candidate configurations. Paid
+comparisons remain explicit opt-in; the last recorded live gates have not passed.
+
+### Live notebook workflow
 
 The opt-in live test uses the same isolated database, real private seed bytes,
 OpenAI embeddings, JWT login and notebook HTTP endpoints. With the existing key
