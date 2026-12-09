@@ -70,6 +70,15 @@ widget coverage is in `test/widget/live_auth_flow_test.dart`; preview and onboar
 regressions remain in their existing suites. Run Flutter tests with `--concurrency=1`
 for repeatable visual baseline comparisons in this environment.
 
+The committed visual baselines use macOS font rendering and the Flutter version
+in `.fvmrc`. The CI Flutter job runs the complete VM test suite on `macos-15` with
+`flutter test --no-pub --coverage --concurrency=1`; it retains exact pixel comparisons.
+Generate and review baseline updates on macOS with the pinned SDK. Other host
+platforms can produce font rasterization differences even with the same fonts.
+Chrome calendar regressions and server/worker tests run separately on Ubuntu.
+Flutter coverage is uploaded as `poodle-flutter-coverage`; server and worker
+coverage remains in `poodle-coverage`.
+
 Server unit tests cover invitation policy and delivery/bootstrap mode guards.
 `identity_access_test.dart` exercises real persistence; `identity_jwt_test.dart`
 sends actual bearer HTTP requests through the SDK authentication handler rather

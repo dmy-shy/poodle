@@ -186,8 +186,11 @@ The database non-regression gate therefore failed despite faster pooled timings.
 Worker timing covers claim through committed processing, excluding client polling
 and post-commit inspection; it is not an end-to-end mobile latency measurement.
 
-Evidence: [controlled comparison](../../output/agentic-rag-optimization-2026-12-09/optimized-v2-pooled-corrected.json)
-and [PostgreSQL comparison](../../output/agentic-rag-optimization-2026-12-09/database-comparison-corrected.json).
+The source reports are local artifacts, excluded from repository checkouts:
+`output/agentic-rag-optimization-2026-12-09/optimized-v2-pooled-corrected.json`
+(controlled comparison) and
+`output/agentic-rag-optimization-2026-12-09/database-comparison-corrected.json`
+(PostgreSQL comparison). The tables and gate outcomes above retain their summary.
 The failed trade-off requires product review before rollout. Student workflow
 checks and deferred teacher correctness/claim-support review are not claimed as passes.
 

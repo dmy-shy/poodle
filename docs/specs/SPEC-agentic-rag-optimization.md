@@ -20,16 +20,17 @@ call. A question with missing evidence may pay for one follow-up pass and one
 additional generation call. Speed must not come from weaker authorization,
 unsupported answers, hidden failures, or incomplete cost accounting.
 
-This document records approved requirements. Implementation follows
-[tasks/plan.md](../../tasks/plan.md); dated outcomes and outstanding gates are
-recorded in [optimization results](../../tasks/agentic-rag-optimization-results.md).
+This document records approved requirements. The implementation and its dated
+outcomes and outstanding gates are recorded in the maintained
+[implementation status](../status/AGENTIC-RAG-OPTIMIZATION-IMPLEMENTATION.md).
 Approval of requirements does not establish that acceptance gates have passed.
 
 ## Evidence and assumptions
 
-The [implementation results](../../tasks/agentic-rag-results.md) and
-[completed comparison](../../output/agentic-rag-2026-12-09/comparison.json)
-record the following on 24 synthetic bilingual questions per path:
+The original local implementation notes (`tasks/agentic-rag-results.md`) and
+completed comparison (`output/agentic-rag-2026-12-09/comparison.json`) recorded
+the following on 24 synthetic bilingual questions per path. These local artifacts
+are not included in repository checkouts; the historical summary is retained here:
 
 | Metric | Frozen one-pass baseline | Current agent |
 | --- | ---: | ---: |
@@ -67,10 +68,10 @@ Confirmed scope and retained assumptions:
    replace the student-workflow check. Teacher review is not a prerequisite for
    completing this technical optimization milestone.
 
-The earlier incomplete evaluation failed on a no-evidence agent case. Its
-[partial report](../../output/agentic-rag-2026-12-09/initial-incomplete-comparison.json)
-remains evidence. A successful isolated retry and one clean comparison do not
-establish that failure's cause or a production failure rate.
+The earlier incomplete evaluation failed on a no-evidence agent case. Its local
+partial report (`output/agentic-rag-2026-12-09/initial-incomplete-comparison.json`)
+is not included in repository checkouts. A successful isolated retry and one
+clean comparison do not establish that failure's cause or a production failure rate.
 
 ## Answering and execution requirements
 
@@ -290,7 +291,7 @@ constraint `^1.25.5`. Use repository-resolved dependencies without adding packag
 | `poodle_worker/tool/evaluate_agentic_rag.dart` | Controlled comparisons and reports |
 | `poodle_worker/test/unit/agentic_rag_evaluation_test.dart` | Evaluator regression tests |
 | `poodle_worker/test/fixtures/agentic_rag/v1.json` | Frozen synthetic bilingual evaluation input |
-| `docs/specs/` and `tasks/*-results.md` | Requirements and dated implementation evidence |
+| `docs/specs/` and `docs/status/` | Requirements and dated implementation evidence |
 
 ## Code and comment style
 
